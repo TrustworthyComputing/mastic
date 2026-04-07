@@ -122,6 +122,12 @@ pub struct KeyCollection {
     /// The ID of the server (0 or 1).
     server_id: i8,
 
+    /// Hamming radius used to aggregate neighboring prefixes.
+    stage_bits: Vec<usize>,
+
+    /// Hamming radii used to aggregate neighboring prefixes in each stage.
+    hamming_radii: Vec<usize>,
+
     /// FLP verification key.
     pub verify_key: [u8; 16],
 
@@ -167,10 +173,20 @@ impl KeyCollection {
         _seed: &prg::PrgSeed,
         depth: Option<usize>,
         verify_key: [u8; 16],
+        stage_bits: Vec<usize>,
+        hamming_radii: Vec<usize>,
     ) -> KeyCollection {
+        assert!(!stage_bits.is_empty());
+        assert_eq!(stage_bits.len(), hamming_radii.len());
+        if let Some(depth) = depth {
+            assert_eq!(depth, stage_bits.iter().sum::<usize>());
+        }
+
         KeyCollection {
             mastic,
             server_id,
+            stage_bits,
+            hamming_radii,
             verify_key,
             depth,
             report_shares: vec![],
@@ -239,6 +255,53 @@ impl KeyCollection {
         child.path.push(dir);
 
         child
+    }
+
+    fn hamming_distance(lhs: &[bool], rhs: &[bool]) -> usize {
+        debug_assert_eq!(lhs.len(), rhs.len());
+        lhs.iter().zip(rhs.iter()).filter(|(l, r)| l != r).count()
+    }
+
+    fn stage_index_for_depth(&self, depth: usize) -> usize {
+        let mut prefix = 0usize;
+        for (stage_idx, bits) in self.stage_bits.iter().enumerate() {
+            prefix += bits;
+            if depth <= prefix {
+                return stage_idx;
+            }
+        }
+        self.stage_bits.len() - 1
+    }
+
+    fn stage_info_for_depth(&self, depth: usize) -> (usize, usize, usize) {
+        let stage_idx = self.stage_index_for_depth(depth);
+        let stage_start = self.stage_bits[..stage_idx].iter().sum();
+        let hamming_radius = self.hamming_radii[stage_idx];
+        (stage_idx, stage_start, hamming_radius)
+    }
+
+    fn aggregate_frontier_values(&self, frontier: &[TreeNode<Field128>]) -> Vec<Vec<Field128>> {
+        let depth = frontier.first().map(|node| node.path.len()).unwrap_or(0);
+        let (_, stage_start, hamming_radius) = self.stage_info_for_depth(depth);
+
+        frontier
+            .par_iter()
+            .map(|node| {
+                let mut aggregated = vec![Field128::from(0); self.mastic.input_len() + 1];
+                let node_suffix = &node.path[stage_start..];
+                let node_prefix = &node.path[..stage_start];
+                for other in frontier {
+                    if other.path[..stage_start] != *node_prefix {
+                        continue;
+                    }
+                    let other_suffix = &other.path[stage_start..];
+                    if Self::hamming_distance(node_suffix, other_suffix) <= hamming_radius {
+                        vec_add(&mut aggregated, &other.value);
+                    }
+                }
+                aggregated
+            })
+            .collect::<Vec<_>>()
     }
 
     pub fn run_flp_queries(&mut self, start: usize, end: usize) -> Vec<Vec<Field128>> {
@@ -369,11 +432,8 @@ impl KeyCollection {
             })
             .collect::<Vec<TreeNode<Field128>>>();
 
-        // These are summed evaluations y for different prefixes.
-        let cnt_values = next_frontier
-            .par_iter()
-            .map(|node| node.value.clone())
-            .collect::<Vec<Vec<Field128>>>();
+        // These are the fuzzy-aggregated evaluations for the next frontier.
+        let cnt_values = self.aggregate_frontier_values(&next_frontier);
 
         // For all prefixes, compute the checks for each client.
         let all_y_checks = self
@@ -529,6 +589,8 @@ impl KeyCollection {
             })
             .collect::<Vec<TreeNode<Field128>>>();
 
+        let cnt_values = self.aggregate_frontier_values(&next_frontier);
+
         self.final_proofs = self
             .report_shares
             .par_iter()
@@ -544,12 +606,7 @@ impl KeyCollection {
             })
             .collect::<Vec<_>>();
         self.frontier = next_frontier;
-
-        // These are summed evaluations y for different prefixes.
-        self.frontier
-            .par_iter()
-            .map(|node| node.value.clone())
-            .collect::<Vec<Vec<Field128>>>()
+        cnt_values
     }
 
     pub fn get_proofs(&self, start: usize, end: usize) -> Vec<[u8; HASH_SIZE]> {
@@ -606,11 +663,14 @@ impl KeyCollection {
     }
 
     pub fn final_shares(&self) -> Vec<Result> {
+        let aggregated_values = self.aggregate_frontier_values(&self.frontier);
+
         self.frontier
             .par_iter()
-            .map(|n| Result {
+            .zip(aggregated_values.par_iter())
+            .map(|(n, value): (&TreeNode<Field128>, &Vec<Field128>)| Result {
                 path: n.path.clone(),
-                value: n.value.clone(),
+                value: value.clone(),
             })
             .collect::<Vec<_>>()
     }
@@ -640,5 +700,110 @@ impl KeyCollection {
             })
             .filter(|result| result.value[input_len] > Field128::from(0))
             .collect::<Vec<_>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_frontier_values_uses_hamming_radius() {
+        let mastic = crate::Mastic::new_histogram(4).unwrap();
+        let seed = crate::prg::PrgSeed::random();
+        let collection = KeyCollection::new(mastic, 0, &seed, Some(2), [0u8; 16], vec![2], vec![1]);
+        let value_len = collection.mastic.input_len() + 1;
+
+        let make_value = |count: u128| {
+            let mut value = vec![Field128::from(0); value_len];
+            value[value_len - 1] = Field128::from(count);
+            value
+        };
+
+        let frontier = vec![
+            TreeNode {
+                path: vec![false, false],
+                value: make_value(1),
+                key_states: vec![],
+                key_values: vec![],
+            },
+            TreeNode {
+                path: vec![false, true],
+                value: make_value(2),
+                key_states: vec![],
+                key_values: vec![],
+            },
+            TreeNode {
+                path: vec![true, false],
+                value: make_value(4),
+                key_states: vec![],
+                key_values: vec![],
+            },
+        ];
+
+        let aggregated = collection.aggregate_frontier_values(&frontier);
+
+        let mut expected_0 = vec![Field128::from(0); value_len];
+        expected_0[value_len - 1] = Field128::from(7);
+        let mut expected_1 = vec![Field128::from(0); value_len];
+        expected_1[value_len - 1] = Field128::from(3);
+        let mut expected_2 = vec![Field128::from(0); value_len];
+        expected_2[value_len - 1] = Field128::from(5);
+
+        assert_eq!(aggregated, vec![expected_0, expected_1, expected_2]);
+    }
+
+    #[test]
+    fn aggregate_frontier_values_respects_stage_prefix() {
+        let mastic = crate::Mastic::new_histogram(4).unwrap();
+        let seed = crate::prg::PrgSeed::random();
+        let collection = KeyCollection::new(
+            mastic,
+            0,
+            &seed,
+            Some(2),
+            [0u8; 16],
+            vec![1, 1],
+            vec![1, 1],
+        );
+        let value_len = collection.mastic.input_len() + 1;
+
+        let make_value = |count: u128| {
+            let mut value = vec![Field128::from(0); value_len];
+            value[value_len - 1] = Field128::from(count);
+            value
+        };
+
+        let frontier = vec![
+            TreeNode {
+                path: vec![false, false],
+                value: make_value(1),
+                key_states: vec![],
+                key_values: vec![],
+            },
+            TreeNode {
+                path: vec![false, true],
+                value: make_value(2),
+                key_states: vec![],
+                key_values: vec![],
+            },
+            TreeNode {
+                path: vec![true, false],
+                value: make_value(4),
+                key_states: vec![],
+                key_values: vec![],
+            },
+        ];
+
+        let aggregated = collection.aggregate_frontier_values(&frontier);
+
+        let mut expected_0 = vec![Field128::from(0); value_len];
+        expected_0[value_len - 1] = Field128::from(3);
+        let mut expected_1 = vec![Field128::from(0); value_len];
+        expected_1[value_len - 1] = Field128::from(3);
+        let mut expected_2 = vec![Field128::from(0); value_len];
+        expected_2[value_len - 1] = Field128::from(4);
+
+        assert_eq!(aggregated, vec![expected_0, expected_1, expected_2]);
     }
 }

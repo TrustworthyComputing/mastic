@@ -1,6 +1,6 @@
 use std::{
-    collections::HashSet,
-    io::{self, Error},
+    collections::{HashMap, HashSet},
+    io,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -47,6 +47,84 @@ fn sample_bits(len: usize) -> Vec<bool> {
     (0..len).map(|_| rng.gen::<bool>()).collect()
 }
 
+fn format_segmented_bitstring(bits: &[bool], segments: &[usize]) -> String {
+    let flat = bits_to_bitstring(bits);
+    if segments.len() <= 1 {
+        return flat;
+    }
+
+    assert_eq!(flat.len(), segments.iter().sum::<usize>());
+
+    let mut out = String::with_capacity(flat.len() + segments.len() - 1);
+    let mut start = 0usize;
+    for (idx, segment_len) in segments.iter().enumerate() {
+        let end = start + segment_len;
+        out.push_str(&flat[start..end]);
+        start = end;
+        if idx + 1 < segments.len() {
+            out.push('|');
+        }
+    }
+    out
+}
+
+fn stage_index_for_depth(depth: usize, stage_bits: &[usize]) -> usize {
+    assert!(!stage_bits.is_empty());
+    let mut prefix = 0usize;
+    for (stage_idx, bits) in stage_bits.iter().enumerate() {
+        prefix += bits;
+        if depth <= prefix {
+            return stage_idx;
+        }
+    }
+    stage_bits.len() - 1
+}
+
+fn stage_threshold(thresholds: &[f64], num_clients: usize, stage_idx: usize) -> u64 {
+    let threshold = thresholds[stage_idx];
+    core::cmp::max(1, (threshold * (num_clients as f64)) as u64)
+}
+
+fn print_snapshot(title: &str, snapshot: &HashMap<Vec<bool>, u64>, segments: &[usize]) {
+    println!("{title}");
+
+    let mut rows = snapshot.iter().collect::<Vec<_>>();
+    rows.sort_by(|(path_a, _), (path_b, _)| bits_to_bitstring(path_a).cmp(&bits_to_bitstring(path_b)));
+
+    for (path, count) in rows {
+        let bits = format_segmented_bitstring(path, segments);
+        println!("Value ({}) \t Count: {}", bits, count);
+    }
+    println!("Total heavy hitters: {}", snapshot.len());
+}
+
+fn print_dimension_snapshot(
+    stage_idx: usize,
+    snapshot: &HashMap<Vec<bool>, u64>,
+    stage_bits: &[usize],
+) {
+    let title = format!("Dimension {} heavy hitters:", stage_idx + 1);
+    print_snapshot(&title, snapshot, &stage_bits[..=stage_idx]);
+}
+
+async fn snapshot_frontier(
+    mastic: &MasticHistogram,
+    client_0: &CollectorClient,
+    client_1: &CollectorClient,
+) -> io::Result<HashMap<Vec<bool>, u64>> {
+    let req = FinalSharesRequest {};
+    let resp_0 = client_0.final_shares(long_context(), req.clone());
+    let resp_1 = client_1.final_shares(long_context(), req);
+    let (shares_0, shares_1) = try_join!(resp_0, resp_1).unwrap();
+    let results = collect::KeyCollection::final_values(mastic.input_len(), &shares_0, &shares_1);
+    let count_idx = mastic.input_len();
+
+    Ok(results
+        .into_iter()
+        .map(|res| (res.path, u128::from(res.value[count_idx]) as u64))
+        .collect::<HashMap<_, _>>())
+}
+
 enum PlaintextReport {
     /// A plaintext report for Mastic. This report type is used for weighted heavy hitters and
     /// attribute-based metrics.
@@ -56,6 +134,7 @@ enum PlaintextReport {
         flp_proof_shares: [Vec<Field128>; 2],
         flp_joint_rand_parts: [[u8; 16]; 2],
         alpha: Vec<bool>,
+        bucket: usize,
     },
 
     /// A plaintext report for Prio3. This report type is used for plain (non-attribute-based)
@@ -77,6 +156,7 @@ impl PlaintextReport {
                 flp_proof_shares: _,
                 flp_joint_rand_parts: _,
                 alpha,
+                bucket: _,
             } => alpha.clone(),
             Self::Prio3 { .. } => panic!("Prio3 reports don't have an alpha"),
         }
@@ -136,10 +216,10 @@ fn generate_reports(cfg: &config::Config, mastic: &MasticHistogram) -> Vec<Plain
             // Synthesize a fake histogram contribution.
             let bucket = rng.gen_range(0..cfg.hist_buckets);
 
-            match cfg.mode {
+            match &cfg.mode {
                 Mode::WeightedHeavyHitters { .. } | Mode::AttributeBasedMetrics { .. } => {
                     // Synthesize a fake input and weight.
-                    let alpha = sample_bits(cfg.data_bits.unwrap());
+                    let alpha = sample_bits(cfg.total_data_bits());
                     let beta = mastic.encode_measurement(&bucket).unwrap();
 
                     let (key_0, key_1) = VidpfKey::gen(&alpha, &beta);
@@ -191,6 +271,7 @@ fn generate_reports(cfg: &config::Config, mastic: &MasticHistogram) -> Vec<Plain
                         flp_proof_shares: [proof_0, proof_1],
                         flp_joint_rand_parts: jr_parts,
                         alpha,
+                        bucket,
                     }
                 }
                 Mode::PlainMetrics => {
@@ -215,6 +296,7 @@ fn generate_reports(cfg: &config::Config, mastic: &MasticHistogram) -> Vec<Plain
             vidpf_keys,
             flp_proof_shares,
             flp_joint_rand_parts,
+            bucket: _,
             ..
         } => {
             let encoded: Vec<u8> = bincode::serialize(nonce).unwrap();
@@ -283,6 +365,23 @@ async fn add_reports(
     let mut report_shares_1 = Vec::with_capacity(num_clients);
     for r in 0..num_clients {
         let idx_1 = zipf.sample(&mut rng) - 1;
+
+        // For small runs, print the sampled client path so the simulation is easy to inspect.
+        if num_clients <= 20 {
+            match &all_reports[idx_1] {
+                PlaintextReport::Mastic { bucket, .. } => {
+                    let path = format_segmented_bitstring(
+                        &all_reports[idx_1].unwrap_alpha(),
+                        &cfg.data_bits,
+                    );
+                    println!(
+                        "Client {r} selected path: {path} (template {idx_1}), bucket: {bucket}"
+                    );
+                }
+                PlaintextReport::Prio3 { .. } => {}
+            }
+        }
+
         let [report_share_0, mut report_share_1] = all_reports[idx_1].to_shares();
 
         if rng.gen_range(0.0..1.0) < malicious_percentage {
@@ -385,19 +484,12 @@ async fn run_flp_queries(
 }
 
 async fn run_level(
-    cfg: &config::Config,
     mastic: &MasticHistogram,
     client_0: &CollectorClient,
     client_1: &CollectorClient,
     num_clients: usize,
+    threshold: u64,
 ) -> io::Result<()> {
-    let threshold = if let Mode::WeightedHeavyHitters { threshold } = cfg.mode {
-        core::cmp::max(1, (threshold * (num_clients as f64)) as u64)
-    } else {
-        return Err(Error::other(
-            "invoked server in an unexpected mode of operation",
-        ));
-    };
     let mut keep;
     let mut split = 1usize;
     let mut malicious = Vec::<usize>::new();
@@ -468,15 +560,9 @@ async fn run_level_last(
     client_0: &CollectorClient,
     client_1: &CollectorClient,
     num_clients: usize,
+    threshold: u64,
 ) -> io::Result<()> {
     let start_last = Instant::now();
-    let threshold = if let Mode::WeightedHeavyHitters { threshold } = cfg.mode {
-        core::cmp::max(1, (threshold * (num_clients as f64)) as u64)
-    } else {
-        return Err(Error::other(
-            "invoked server in an unexpected mode of operation",
-        ));
-    };
 
     let req = TreeCrawlLastRequest {};
     let resp_0 = client_0.tree_crawl_last(long_context(), req.clone());
@@ -517,22 +603,12 @@ async fn run_level_last(
     let resp_1 = client_1.tree_prune(long_context(), req);
     try_join!(resp_0, resp_1).unwrap();
 
-    let req = FinalSharesRequest {};
-    let resp_0 = client_0.final_shares(long_context(), req.clone());
-    let resp_1 = client_1.final_shares(long_context(), req);
-    let (shares_0, shares_1) = try_join!(resp_0, resp_1).unwrap();
     println!(
         "- Time for level {}: {:?}\n",
-        cfg.data_bits.unwrap(),
+        cfg.total_data_bits(),
         start_last.elapsed().as_secs_f64()
     );
-    for res in &collect::KeyCollection::final_values(mastic.input_len(), &shares_0, &shares_1) {
-        let bits = mastic::bits_to_bitstring(&res.path);
-        if res.value[mastic.input_len() - 1] > Field128::from(0) {
-            println!("Value ({}) \t Count: {:?}", bits, res.value);
-        }
-    }
-
+    
     Ok(())
 }
 
@@ -701,9 +777,11 @@ async fn main() -> io::Result<()> {
     )
     .spawn();
 
-    println!("- Mode: {:?}", cfg.mode);
+    println!("- Mode: {:?}", &cfg.mode);
     println!("- Using {:?} histogram buckets", cfg.hist_buckets);
-    println!("- Using {:?} bits", cfg.data_bits);
+    println!("- Using stage bits: {:?}", &cfg.data_bits);
+    println!("- Total bits: {:?}", cfg.total_data_bits());
+    println!("- Hamming radii: {:?}", &cfg.hamming_radius);
 
     let mastic = Mastic::new_histogram(cfg.hist_buckets).unwrap();
     let start = Instant::now();
@@ -748,23 +826,53 @@ async fn main() -> io::Result<()> {
     }
 
     let start = Instant::now();
-    match cfg.mode {
-        Mode::WeightedHeavyHitters { .. } => {
+    match &cfg.mode {
+        Mode::WeightedHeavyHitters { thresholds } => {
+            assert_eq!(thresholds.len(), cfg.data_bits.len());
+            assert_eq!(cfg.hamming_radius.len(), cfg.data_bits.len());
+
             tree_init(&client_0, &client_1).await?;
 
-            for level in 0..cfg.data_bits.unwrap() - 1 {
+            let total_bits = cfg.total_data_bits();
+            assert!(total_bits > 0);
+            let stage_boundaries = cfg
+                .data_bits
+                .iter()
+                .scan(0usize, |acc, bits| {
+                    *acc += *bits;
+                    Some(*acc)
+                })
+                .collect::<Vec<_>>();
+            let mut next_stage_to_print = 0usize;
+            for level in 0..total_bits - 1 {
                 let start_level = Instant::now();
                 if level == 0 {
                     run_flp_queries(&cfg, &mastic, &client_0, &client_1, num_clients).await?;
                 }
-                run_level(&cfg, &mastic, &client_0, &client_1, num_clients).await?;
+                let stage_idx = stage_index_for_depth(level + 1, &cfg.data_bits);
+                let threshold = stage_threshold(thresholds, num_clients, stage_idx);
+                run_level(&mastic, &client_0, &client_1, num_clients, threshold).await?;
+                if next_stage_to_print < stage_boundaries.len()
+                    && level + 1 == stage_boundaries[next_stage_to_print]
+                    && level + 1 < total_bits
+                {
+                    let snapshot = snapshot_frontier(&mastic, &client_0, &client_1).await?;
+                    print_dimension_snapshot(next_stage_to_print, &snapshot, &cfg.data_bits);
+                    next_stage_to_print += 1;
+                }
                 println!(
-                    "- Time for level {}: {:?}",
+                    "- Time for level {} (stage {}): {:?}",
                     level + 1,
+                    stage_idx + 1,
                     start_level.elapsed().as_secs_f64()
                 );
             }
-            run_level_last(&cfg, &mastic, &client_0, &client_1, num_clients).await?;
+            let last_stage_idx = stage_index_for_depth(total_bits, &cfg.data_bits);
+            let threshold = stage_threshold(thresholds, num_clients, last_stage_idx);
+            run_level_last(&cfg, &mastic, &client_0, &client_1, num_clients, threshold).await?;
+
+            let final_snapshot = snapshot_frontier(&mastic, &client_0, &client_1).await?;
+            print_dimension_snapshot(last_stage_idx, &final_snapshot, &cfg.data_bits);
         }
 
         Mode::AttributeBasedMetrics { num_attributes } => {
@@ -773,8 +881,8 @@ async fn main() -> io::Result<()> {
                 let mut rng = rand::thread_rng();
                 let zipf = zipf::ZipfDistribution::new(cfg.zipf_unique_buckets, cfg.zipf_exponent)
                     .unwrap();
-                let mut unique_inputs = HashSet::with_capacity(num_attributes);
-                for _ in 0..num_attributes {
+                let mut unique_inputs = HashSet::with_capacity(*num_attributes);
+                for _ in 0..*num_attributes {
                     let client_index = zipf.sample(&mut rng);
                     unique_inputs.insert(reports[client_index].unwrap_alpha());
                 }

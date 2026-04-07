@@ -66,13 +66,15 @@ Metrics with Prio) uses a different config. The contents that are shared between
 all the config files are shown below:
 
 ```toml
-data_bits = 8                       # Number of bits of each string.
+data_bits = [4, 4]                  # Number of bits in each stage / dimension.
 hist_buckets = 2                    # Number of each histogram buckets
 
 # [mode]                            # Mode of operation, one of:
-# mode.weighted_heavy_hitters.threshold = 0.01
+# mode.weighted_heavy_hitters.thresholds = [0.01, 0.01]
 # mode.attribute_based_metrics.num_attributes = 10
 # mode = "plain_metrics"
+
+hamming_radius = [0, 0]             # Hamming radius for each stage.
 
 server_0 = "0.0.0.0:8000"           # The `IP:port` for server 0.
 server_1 = "0.0.0.0:8001"           # The `IP:port` for server 1.
@@ -88,7 +90,7 @@ zipf_exponent = 1.03                # Zipf exponent
 [weighted-heavy-hitters.toml](./src/configs/weighted-heavy-hitters.toml)
 ```toml
 # ...
-mode.weighted_heavy_hitters.threshold = 0.01
+mode.weighted_heavy_hitters.thresholds = [0.01, 0.01]
 # ...
 ```
 

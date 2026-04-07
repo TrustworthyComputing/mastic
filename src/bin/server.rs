@@ -40,7 +40,8 @@ use tarpc::{
 struct CollectorServer {
     server_id: i8,
     seed: prg::PrgSeed,
-    data_bits: Option<usize>,
+    data_bits: Vec<usize>,
+    hamming_radii: Vec<usize>,
     arc: Arc<Mutex<collect::KeyCollection>>,
 }
 
@@ -52,8 +53,10 @@ impl Collector for CollectorServer {
             Mastic::new_histogram(req.hist_buckets).unwrap(),
             self.server_id,
             &self.seed,
-            self.data_bits,
+            Some(self.data_bits.iter().sum()),
             req.verify_key,
+            self.data_bits.clone(),
+            self.hamming_radii.clone(),
         );
         "Done".to_string()
     }
@@ -323,8 +326,8 @@ impl Collector for CollectorServer {
 async fn main() -> io::Result<()> {
     let (cfg, server_id, _, _) = config::get_args("Server", true, false, false);
     let server_addr = match server_id {
-        0 => cfg.server_0,
-        1 => cfg.server_1,
+        0 => cfg.server_0.clone(),
+        1 => cfg.server_1.clone(),
         _ => panic!("Oh no!"),
     };
 
@@ -332,12 +335,22 @@ async fn main() -> io::Result<()> {
     let mastic = Mastic::new_histogram(cfg.hist_buckets).unwrap();
 
     let coll =
-        collect::KeyCollection::new(mastic.clone(), server_id, &seed, cfg.data_bits, [0u8; 16]);
+        collect::KeyCollection::new(
+            mastic.clone(),
+            server_id,
+            &seed,
+            Some(cfg.total_data_bits()),
+            [0u8; 16],
+            cfg.data_bits.clone(),
+            cfg.hamming_radius.clone(),
+        );
     let arc = Arc::new(Mutex::new(coll));
 
     println!("Server {} running at {:?}", server_id, server_addr);
     // Listen on any IP
     let listener = tcp::listen(&server_addr, Bincode::default).await?;
+    let data_bits = cfg.data_bits.clone();
+    let hamming_radii = cfg.hamming_radius.clone();
     listener
         // Ignore accept errors.
         .filter_map(|r| future::ready(r.ok()))
@@ -346,7 +359,8 @@ async fn main() -> io::Result<()> {
             let server = CollectorServer {
                 server_id,
                 seed: seed.clone(),
-                data_bits: cfg.data_bits,
+                data_bits: data_bits.clone(),
+                hamming_radii: hamming_radii.clone(),
                 arc: arc.clone(),
             };
 

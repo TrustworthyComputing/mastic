@@ -1,7 +1,8 @@
-mode.weighted_heavy_hitters.threshold = 0.01
+mode.weighted_heavy_hitters.thresholds = [0.01, 0.01, 0.01]
 
-data_bits = 8
+data_bits = [2, 2, 2]
 hist_buckets = 4
+hamming_radius = [1, 1, 1]
 
 server_0 = "0.0.0.0:8000"
 server_1 = "0.0.0.0:8001"

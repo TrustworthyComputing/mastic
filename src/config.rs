@@ -8,10 +8,10 @@ use serde::Deserialize;
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Simulate weighted heavy hitters. In this mode, the aggregators compute the subset of inputs
-    /// whose total weight exceed a given threshold.
+    /// whose total weight exceed a given threshold. Each stage can use its own threshold.
     WeightedHeavyHitters {
-        /// The weighted heavy hitters threshold.
-        threshold: f64,
+        /// The weighted heavy hitters thresholds, one per stage.
+        thresholds: Vec<f64>,
     },
 
     /// Simulate attribute-based metrics. In this mode, the aggregators agree on a set of
@@ -28,11 +28,14 @@ pub enum Mode {
 
 #[derive(Deserialize)]
 pub struct Config {
-    /// Number of bits of each string.
-    pub data_bits: Option<usize>,
+    /// Number of bits in each stage / dimension.
+    pub data_bits: Vec<usize>,
 
     /// Number of histogram buckets for the FLP range check.
     pub hist_buckets: usize,
+
+    /// Hamming radii used when aggregating neighboring prefixes on the server.
+    pub hamming_radius: Vec<usize>,
 
     /// The servers will output the collection of strings that more than a `threshold` of clients
     /// hold.
@@ -55,6 +58,28 @@ pub struct Config {
 
     /// The `IP:port` tuple for server 1.
     pub server_1: String,
+}
+
+impl Config {
+    pub fn total_data_bits(&self) -> usize {
+        self.data_bits.iter().sum()
+    }
+
+    pub fn stage_index_for_depth(&self, depth: usize) -> usize {
+        assert!(!self.data_bits.is_empty());
+        let mut prefix = 0usize;
+        for (stage_idx, stage_bits) in self.data_bits.iter().enumerate() {
+            prefix += stage_bits;
+            if depth <= prefix {
+                return stage_idx;
+            }
+        }
+        self.data_bits.len() - 1
+    }
+
+    pub fn stage_start(&self, stage_idx: usize) -> usize {
+        self.data_bits[..stage_idx].iter().sum()
+    }
 }
 
 pub fn get_config(filename: &str) -> Config {

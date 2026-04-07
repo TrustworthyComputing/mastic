@@ -119,14 +119,14 @@ impl MasticHistogram {
     /// number of buckets, and parallel sum gadget chunk length.
     pub fn new_histogram(length: usize) -> Result<Self, VdafError> {
         Mastic::new(Histogram::new(
-            length,
-            histogram_chunk_length(
                 length,
-                Mode::WeightedHeavyHitters {
-                    threshold: 0.0, // Unused here.
+                histogram_chunk_length(
+                    length,
+                    Mode::WeightedHeavyHitters {
+                    thresholds: vec![0.0], // Unused here.
                 },
-            ),
-        )?)
+                ),
+            )?)
     }
 }
 
